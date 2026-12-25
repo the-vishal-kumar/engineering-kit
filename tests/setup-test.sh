@@ -37,8 +37,8 @@ cmds = {e: [h["command"] for g in gs for h in g["hooks"]] for e, gs in cfg["hook
 assert cfg["theme"] == "dark"
 assert len(cmds["PreToolUse"]) == 1, cmds
 assert len(cmds["SubagentStart"]) == 2 and sum("governor.py" in c for c in cmds["SubagentStart"]) == 1, cmds
-assert len(cmds["Stop"]) == 2 and "echo mine" in cmds["Stop"], cmds
-assert len(cmds["SubagentStop"]) == 2 and len(cmds["UserPromptSubmit"]) == 1, cmds
+assert len(cmds["Stop"]) == 3 and "echo mine" in cmds["Stop"], cmds  # delivery-check (the user's form), echo mine, domino-check
+assert len(cmds["SubagentStop"]) == 2 and len(cmds["UserPromptSubmit"]) == 2, cmds
 post = [(g.get("matcher"), h["command"]) for g in cfg["hooks"]["PostToolUse"] for h in g["hooks"]]
 assert len(post) == 1 and post[0][0] == "Edit|Write|Bash" and "bus-stamp.py" in post[0][1], post
 PY
@@ -83,4 +83,25 @@ assert "python3 ~/.claude/governor/governor.py start" in start and len(start) ==
 PY
 echo "ok  4 a Bash-matcher governor entry does not suppress the kit's * hook; the verb is anchored"
 
-echo "setup-test: 6/6 passed"
+# 5 the domino-check hook is installed and registered once on UserPromptSubmit and Stop, beside a user's own entry.
+H="$(home)"; mkdir -p "$H/.claude"
+echo '{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "python3 ~/.claude/hooks/domino-check.py"}]}]}}' > "$H/.claude/settings.json"
+run "$H"; run "$H"
+python3 - "$H/.claude/settings.json" <<'PY' || fail "5 domino-check registration"
+import json, sys
+cfg = json.load(open(sys.argv[1]))
+for event in ("UserPromptSubmit", "Stop"):
+    cmds = [h["command"] for g in cfg["hooks"][event] for h in g["hooks"] if "domino-check.py" in h["command"]]
+    assert len(cmds) == 1, (event, cmds)
+PY
+for f in hooks/domino-check.py hooks/domino-check-test.py; do [ -f "$H/.claude/$f" ] || fail "5 installed $f"; done
+H="$(home)"; run "$H"  # a fresh home with no settings: both events get it
+python3 - "$H/.claude/settings.json" <<'PY' || fail "5 domino-check on a fresh home"
+import json, sys
+cfg = json.load(open(sys.argv[1]))
+for event in ("UserPromptSubmit", "Stop"):
+    assert sum("domino-check.py" in h["command"] for g in cfg["hooks"][event] for h in g["hooks"]) == 1, event
+PY
+echo "ok  5 domino-check is installed and registered once on UserPromptSubmit and Stop"
+
+echo "setup-test: 7/7 passed"

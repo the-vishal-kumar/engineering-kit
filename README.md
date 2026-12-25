@@ -18,7 +18,7 @@ How software gets built here, by people and by coding agents: one set of rules, 
 - `agents/`: Claude Code agent briefs for the principals (`product`, `dev`, `qa`, `integrator`), their workers and the `delivery-lead`.
 - `skills/triad/`: the `/triad` orchestrator that runs Product, Dev, QA and the Integrator on a feature request.
 - `governor/`: the Resource Governor (`governor.py`), its reference (`README.md`), its self-check (`selfcheck.py`), limits (`config.json`) and an example list of local services (`services.example.json`).
-- `hooks/`: the delivery-check hook, which has the session running the triad run the Delivery Lead after every loop, and the bus-stamp hook, which adds a timestamp to every new bus line; each with its self-check.
+- `hooks/`: the delivery-check hook, which has the session running the triad run the Delivery Lead after every loop, the bus-stamp hook, which adds a timestamp to every new bus line, and the domino-check hook, which asks for one sweep of every workspace repo after every third turn in which the session edited files, committed or pushed; each with its self-check.
 - `tests/`: a self-check for `setup.sh` that runs it into temp homes.
 - `review/`, `.claude/commands/`, `codex/prompts/`: the code review guide and its entry points.
 
@@ -35,6 +35,8 @@ It installs `AGENTS.md`, the agents, the triad skill, the Governor and the hooks
 Then list the local services your agents use (databases, search, dev servers) in `~/.claude/governor/services.json`, in the format of `governor/services.example.json`: each service has `containers` (Docker names, or a prefix ending in `-`) or `port` (a dev server's listening port), the `repo` where its commands run, its own `stop` and `start` commands, and optionally `stops`, every service its stop command takes down. The Governor uses it to tell agents which running services no live agent needs.
 
 Set `TZ` in the environment Claude Code runs in to the team's agreed time zone; ETAs and bus timestamps use it.
+
+To have the domino sweep name extra places for a folder (a server, a second copy of a site), list them in `~/.claude/governor/domino-extra.json` as `{"<folder>": "<what else to check>"}`; the text applies in that folder and inside it, and a key ending in `/.` applies to that folder only.
 
 Start work in Claude Code with `/triad <feature request>`.
 
@@ -73,6 +75,7 @@ The review ends in one verdict, **approve** or **request changes**; any finding 
 python3 governor/selfcheck.py
 python3 hooks/delivery-check-test.py
 python3 hooks/bus-stamp-test.py
+python3 hooks/domino-check-test.py
 bash tests/setup-test.sh
 ```
 
