@@ -5,7 +5,7 @@ How software gets built here, by people and by coding agents: one set of rules, 
 ## What it holds
 
 - Agent rules: a product, dev, QA and integrator flow with a review before every handoff, quality gates, end-to-end checks through the UI as a real user, a change carried everywhere it appears in one pass, and documentation standards.
-- A resource governor that lets several agents work in parallel without exhausting the machine.
+- A resource governor that lets several agents work in parallel without exhausting the machine: it prices each heavy step from what that kind of step has used, and a step that does not fit waits its turn.
 - A delivery lead that holds every agent to its estimate and re-plans after every loop.
 - An integrator that folds, pushes and keeps the release page current while the next win is in QA.
 - A verify recipe per repo, so Dev exercises each change as a user would before QA does, and measurable targets for speed, size and cost work.

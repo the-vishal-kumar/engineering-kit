@@ -7,6 +7,7 @@ Runs against a temp GOVERNOR_DIR (never the live state). Exits 0 only if every c
 """
 import atexit
 import contextlib
+import fcntl
 import importlib.util
 import io
 import json
@@ -802,7 +803,7 @@ def _():
     assert code == 0, err
 
 
-@case("42 priority: a denied priority request makes other new leases wait; held leases stay")
+@case("42 priority: another new lease waits only while the waiting priority work would not fit beside it; held leases stay")
 def _():
     reset(host=16000)
     assert call("priority", "set", "test:app-claim")[0] == 0
@@ -810,9 +811,13 @@ def _():
     V["host"] = 3000  # effective free < heavy_mb with one held: the priority request is denied
     code, out = heavy("acquire", "test:app-claim")
     assert code == 1 and "test:app-claim" in state()["priority_pending"], out
-    V["host"] = 16000
+    V["host"] = 7000  # other-b alone fits (7000 >= 4096), but 7000 - 4096 leaves less than the waiting 4096
     code, out = heavy("acquire", "test:other-b")
     assert code == 1 and "GOVERNOR: priority work waiting (test:app-claim)" in out, out
+    V["host"] = 16000  # both fit: the lane holds nothing back
+    code, out = heavy("acquire", "test:other-c")
+    assert code == 0 and "test:app-claim" in state()["priority_pending"], out
+    heavy("release", "test:other-c")
     assert heavy("acquire", "test:other-a")[0] == 0  # held lease renews, never revoked
     assert "test:other-a" in state()["leases"]
     code, out = call("status")
@@ -835,7 +840,7 @@ def _():
     heavy("acquire", "test:x")
     V["host"] = 3000
     assert heavy("acquire", "test:p1")[0] == 1
-    V["host"] = 16000
+    V["host"] = 7000
     assert heavy("acquire", "test:y")[0] == 1
     tick(601)
     assert heavy("acquire", "test:y")[0] == 0  # the priority request did not come back: its wait expired
@@ -851,7 +856,7 @@ def _():
     heavy("acquire", "test:x")
     V["host"] = 3000
     assert heavy("acquire", "test:b")[0] == 1
-    V["host"] = 16000
+    V["host"] = 7000
     assert heavy("acquire", "test:y")[0] == 1
     assert call("priority", "clear")[0] == 0 and not os.path.exists(g.PRIORITY)
     assert heavy("acquire", "test:y")[0] == 0
@@ -905,7 +910,7 @@ def _():
     heavy("acquire", "test:x")
     V["host"] = 3000
     heavy("acquire", "test:p")
-    V["host"] = 16000
+    V["host"] = 7000
     code, out = heavy("acquire", "test:y")  # a priority wait is not a memory denial: no service hint
     assert code == 1 and "idle services" not in out, out
 
@@ -1462,6 +1467,193 @@ def _():
     finally:
         subprocess.run = keep
         os.remove(g.PROBES)
+
+
+@case("70 heavy reserve: a name with no history takes its kind's upper-quartile reserve once 3 keys have history; else heavy_mb")
+def _():
+    reset(host=12000)
+    run_lease("test:my-app-claim", 1500)
+    run_lease("test:small-lib", 300)
+    assert heavy("acquire", "test:early")[0] == 0  # two keys of the kind are not enough
+    assert re.search(r"lease grant test:early .* reserve=4096MB", log()), log()
+    heavy("release", "test:early")
+    run_lease("test:mid-size", 800)
+    run_lease("test:huge-suite", 3900)  # one blurred or huge peak does not set the price for every new name
+    assert heavy("acquire", "test:brandnew")[0] == 0  # reserves 512, 1000, 1875, 4096: upper quartile 1875
+    assert re.search(r"lease grant test:brandnew .* reserve=1875MB", log()), log()
+    assert heavy("acquire", "test:small-lib-x")[0] == 0  # its own history still wins over the kind's
+    assert re.search(r"lease grant test:small-lib-x .* reserve=512MB", log()), log()
+    assert heavy("acquire", "build:brandnew")[0] == 0
+    assert re.search(r"lease grant build:brandnew .* reserve=4096MB", log()), log()
+
+
+@case("71 priority: with nothing held a non-priority lease still waits when the priority work would not fit beside it")
+def _():
+    reset(host=16000)
+    call("priority", "set", "test:app-claim")
+    assert heavy("acquire", "test:other-a")[0] == 0
+    V["host"] = 3000
+    assert heavy("acquire", "test:app-claim")[0] == 1
+    heavy("release", "test:other-a")
+    code, out = heavy("acquire", "test:other-b")  # host 3000, nothing held: the floor of one would admit it
+    assert code == 1 and "priority work waiting" in out, out
+    assert heavy("acquire", "test:app-claim")[0] == 0  # the floor of one went to the priority work
+
+
+def waiting(label, seconds, on_sleep):
+    """heavy acquire --wait with a fake sleep: each sleep advances the clock and runs on_sleep(n)."""
+    naps = []
+
+    def nap(s):
+        naps.append(s)
+        tick(s)
+        on_sleep(len(naps))
+    real, g.sleep = g.sleep, nap
+    try:
+        code, out = heavy("acquire", label, "--wait", str(seconds))
+    finally:
+        g.sleep = real
+    return code, out, naps
+
+
+@case("72 acquire --wait: granted as soon as memory frees, one output line, one deny line in the log, state.lock free while it waits")
+def _():
+    reset(host=16000)
+    assert heavy("acquire", "test:held")[0] == 0
+    V["host"] = 3000
+    free = []
+
+    def on_sleep(n):
+        with open(g.LOCK, "a") as f:  # a hook or another agent can take the lock while this acquire waits
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            free.append(n)
+        assert pre()[0] == 0
+        if n == 3:
+            V["host"] = 16000
+    code, out, naps = waiting("test:late", 30, on_sleep)
+    assert code == 0 and out.strip() == "heavy ok test:late", out
+    assert len(naps) == 3 and free == [1, 2, 3], (naps, free)
+    assert log().count("lease deny test:late") == 1 and "lease grant test:late" in log(), log()
+    assert not g.RETRYING[0]
+
+
+@case("73 acquire --wait: exits 1 with one WAIT line when the wait runs out; the wait is capped at WAIT_MAX_S")
+def _():
+    reset(host=16000)
+    assert heavy("acquire", "test:held")[0] == 0
+    V["host"] = 3000
+    code, out, naps = waiting("test:never", 9, lambda n: None)
+    assert code == 1 and out.count("heavy WAIT test:never") == 1 and len(naps) == 3, (code, out, naps)
+    code, out, naps = waiting("test:never", 99999, lambda n: None)
+    assert code == 1 and len(naps) * g.WAIT_POLL_S == g.WAIT_MAX_S, naps
+    assert "test:never" not in state()["leases"]
+    code, out, naps = waiting("test:held", 30, lambda n: None)  # a renewal never waits
+    assert code == 0 and not naps, (code, out, naps)
+
+
+@case("74 acquire --wait: a missing or non-numeric value is a usage error; 0 and plain acquire ask once")
+def _():
+    reset(host=16000)
+    for bad in (["--wait"], ["--wait", "soon"], ["--wait", "nan"]):
+        code, out = heavy("acquire", "test:a", *bad)
+        assert code == 2 and "usage" in out, (bad, code, out)
+    assert heavy("acquire", "test:a", "--wait", "0")[0] == 0
+    assert list(state()["leases"]) == ["test:a"]
+    V["host"] = 3000
+    code, out, naps = waiting("test:b", 0, lambda n: None)
+    assert code == 1 and not naps, (code, naps)
+    assert heavy("release", "test:a", "--wait", "5")[0] == 0  # the flag belongs to acquire only: release is untouched
+
+
+@case("75 stampede: leases asked for in the same instant are counted by their reserves before any has grown")
+def _():
+    reset(host=12000)
+    run_lease("test:my-app-claim", 1500)  # every test:my-app name now reserves 1875
+    V["host"] = 9000
+    codes = [heavy("acquire", f"test:my-app-burst{i}")[0] for i in range(6)]
+    assert codes == [0, 0, 0, 0, 1, 1], codes  # 4 x 1875 = 7500 <= 9000 < 5 x 1875
+    held = state()["leases"]
+    assert sum(l["reserve"] for l in held.values()) <= 9000, held
+
+
+@case("76 priority: a waiting Docker-kind priority request keeps other Docker-kind leases out, however much memory is free")
+def _():
+    reset(host=16000)
+    call("priority", "set", "docker-build:prio")
+    assert heavy("acquire", "restore:d1")[0] == 0
+    code, out = heavy("acquire", "docker-build:prio")
+    assert code == 1 and "another docker-kind lease held" in out, out
+    heavy("release", "restore:d1")
+    code, out = heavy("acquire", "restore:d2")
+    assert code == 1 and "priority work waiting (docker-build:prio)" in out, out
+    assert heavy("acquire", "test:light")[0] == 0  # other kinds pass: both fit
+    assert heavy("acquire", "docker-build:prio")[0] == 0
+
+
+def learn_small_kind():
+    for name in ("test:lib-a", "test:lib-b", "test:lib-c"):
+        run_lease(name, 100)  # three learned keys at the 512 floor: an unseen test name is priced 512
+
+
+@case("77 unseen names: one at a time rides on the kind's price; a second held together reserves heavy_mb")
+def _():
+    reset(host=12000)
+    learn_small_kind()
+    V["host"] = 9000
+    codes = [heavy("acquire", f"test:unseen{i}")[0] for i in range(4)]
+    assert codes == [0, 0, 0, 1], codes  # 512 + 4096 + 4096 <= 9000 < 512 + 3 x 4096
+    assert [l["reserve"] for l in state()["leases"].values()] == [512, 4096, 4096], state()["leases"]
+    heavy("release", "test:unseen0")
+    assert "unseen" not in state()["leases"]["test:unseen1"] or state()["leases"]["test:unseen1"]["unseen"]
+
+
+@case("78 learning: a lease too short or overlapped to teach still teaches a peak above its key's reserve")
+def _():
+    reset(host=12000)
+    learn_small_kind()
+    run_lease("test:giant-suite", 4000, readings=1)  # priced 512 from its kind, grew 4000, one reading only
+    assert "learn heavy test:giant-suite peak=4000MB" in log(), log()
+    assert heavy("acquire", "test:giant-suite")[0] == 0
+    assert state()["leases"]["test:giant-suite"]["reserve"] == 4096
+    heavy("release", "test:giant-suite")
+    run_lease("test:lib-a", 100, readings=1)  # nothing above its reserve: too few readings still teach nothing
+    assert "learn skip test:lib-a: 1 readings" in log(), log()
+
+
+@case("79 acquire --wait: the flag is accepted only after the name; --wait=N is a usage error")
+def _():
+    reset(host=16000)
+    for bad in (["--wait", "5", "test:a"], ["test:a", "--wait=5"], ["test:a", "x", "--wait", "5"]):
+        code, out = heavy("acquire", *bad)
+        assert code == 2 and "usage" in out, (bad, code, out)
+    assert not os.path.exists(g.STATE) or not state()["leases"]
+
+
+@case("80 a denial stays exit 1 when its hint fails; a waiting acquire runs the hint once, for the answer it prints")
+def _():
+    reset(host=16000)
+    SVC.update({"search": 1500.0})
+    assert heavy("acquire", "test:held")[0] == 0
+    V["host"] = 3000
+    calls = []
+    real = g.idle_hint
+
+    def counted(st, cfg):
+        calls.append(1)
+        return real(st, cfg)
+    g.idle_hint = counted
+    try:
+        code, out, naps = waiting("test:b", 9, lambda n: None)
+        assert code == 1 and len(naps) == 3 and len(calls) == 1, (code, naps, calls)
+        assert "search 1500MB" in out, out
+
+        def boom(st, cfg):
+            raise RuntimeError("hint")
+        g.idle_hint = boom
+        code, out = heavy("acquire", "test:c")
+        assert code == 1 and "ERROR after-lock" in log(), (code, log())
+    finally:
+        g.idle_hint = real
 
 
 print(f"selfcheck: {len(PASSED)}/{len(PASSED)} passed ({CANDIDATE})")

@@ -6,7 +6,8 @@
   governor.py stop     SubagentStop hook: unregister it and release its heavy leases
   governor.py status   print vitals (host + Docker VM), capacity, leases and agents
   governor.py reset    clear state (use if counts look stuck)
-  governor.py heavy acquire <kind>:<name>   exit 0 granted or renewed, 1 denied (wait), 2 usage error
+  governor.py heavy acquire <kind>:<name> [--wait <seconds>]   exit 0 granted or renewed, 1 denied, 2 usage error;
+                 --wait keeps asking (every 3 s, at most 60 s) until granted, then exits 1
   governor.py heavy release <kind>:<name>   exit 0 always
   governor.py heavy status                  print leases, exit 0
   governor.py priority set <prefix>...      priority lanes (one lease-name prefix per line in GOVERNOR_DIR/priority)
@@ -22,8 +23,10 @@ probes.json (10 s cache of the read-only ps, lsof, simctl and docker probes).
 Deny = exit code 2 with the reason on stderr. Any internal error fails open (exit 0)
 so a governor bug never blocks Claude Code.
 """
+import contextlib
 import copy
 import fcntl
+import io
 import json
 import math
 import os
@@ -40,6 +43,8 @@ PRIORITY = os.path.join(HERE, "priority")
 SERVICES_FILE = os.path.join(HERE, "services.json")
 PROBES = os.path.join(HERE, "probes.json")
 PROBE_CACHE_S = 10  # ps, lsof, simctl and docker output is reused this long by every governor process
+WAIT_MAX_S = 60        # longest `heavy acquire --wait`: well under the Bash timeout of the call that runs the step
+WAIT_POLL_S = 3        # a waiting acquire asks again this often, with state.lock released in between
 PRIORITY_WAIT_S = 600  # a denied priority request holds non-priority leases back this long
 
 TEAMS = ("product", "dev", "qa", "integrator")
@@ -82,6 +87,7 @@ AGENT_MEASURE_S = 60      # agent price is measured at most this often, and only
 LEARN_MIN_SAMPLES = 3     # a lease teaches its peak only when this many readings fell inside its life
 LEARN_PEAKS = 5           # the reserve follows the highest of the last this-many peaks per key
 LEARN_KEYS_MAX = 50
+KIND_MIN_KEYS = 3         # a kind lends its upper-quartile reserve to an unseen name once this many of its keys have history
 BYPASS_PATHS = {os.path.realpath(os.path.expanduser("~/.claude/governor/governor.py")), os.path.realpath(__file__)}
 
 
@@ -265,11 +271,17 @@ def learn_key(label):
 
 
 def heavy_reserve(st, cfg, key):
-    """Reserve for a new lease: highest recent peak growth of its key plus the margin, within [heavy_min_mb, heavy_mb];
-    heavy_mb while the key has no history."""
-    peaks = st["learned"]["heavy"].get(key, {}).get("peaks")
+    """Reserve for a new lease: highest recent peak growth of its key plus the margin, within [heavy_min_mb, heavy_mb].
+    A key with no history takes the upper-quartile reserve of the learned keys of its kind (KIND_MIN_KEYS or more);
+    heavy_mb while the kind has fewer."""
+    h = st["learned"]["heavy"]
+    peaks = h.get(key, {}).get("peaks")
     if not peaks:
-        return cfg["heavy_mb"]
+        kind = key.split(":", 1)[0] + ":"
+        known = sorted(heavy_reserve(st, cfg, k) for k, v in h.items() if k.startswith(kind) and v.get("peaks"))
+        if len(known) < KIND_MIN_KEYS:
+            return cfg["heavy_mb"]
+        return known[math.ceil(0.75 * len(known)) - 1]
     return round(min(cfg["heavy_mb"], max(cfg["heavy_min_mb"], max(peaks) * (1 + cfg["learn_margin_pct"] / 100))))
 
 
@@ -296,10 +308,12 @@ def learn_from_lease(st, cfg, label, lease):
         overlap = la.get("release_t", 0) > lease.get("t0", lease["t"])
         la["release_t"] = now()
         n, peak = lease.get("samples", 0), lease.get("peak")
-        if overlap:
+        # A lease that cannot teach normally still teaches a peak above what its key reserves, so an under-priced name corrects.
+        over = good_num(peak) and peak * (1 + cfg["learn_margin_pct"] / 100) > heavy_reserve(st, cfg, learn_key(label))
+        if overlap and not over:
             log(f"learn skip {label}: another lease ended while it was held")
             return
-        if not good_num(n) or n < LEARN_MIN_SAMPLES:
+        if (not good_num(n) or n < LEARN_MIN_SAMPLES) and not over:
             log(f"learn skip {label}: {n} readings during the lease (needs {LEARN_MIN_SAMPLES})")
             return
         if peak is None:
@@ -825,6 +839,8 @@ AFTER_LOCK = []  # output that runs docker, lsof, ps or simctl, run by main() af
 
 
 def defer_idle_hint(st, cfg):
+    if QUIET[0]:
+        return
     snap = copy.deepcopy(st)
 
     def show():
@@ -883,7 +899,7 @@ def heavy(args, st, cfg):
         learn_from_lease(st, cfg, label, lease)
         return 0
     if sub != "acquire" or not LABEL_RE.fullmatch(label):
-        sys.stderr.write("usage: governor.py heavy acquire|release <kind>:<name> | heavy status\n"
+        sys.stderr.write("usage: governor.py heavy acquire <kind>:<name> [--wait <seconds>] | heavy release <kind>:<name> | heavy status\n"
                          f"kinds: {' '.join(HEAVY_KINDS)}\n")
         return 2
     t = now()
@@ -893,7 +909,8 @@ def heavy(args, st, cfg):
     if s["host"] is not None and s["host"] < cfg["agent_mb"]:  # raw emergency: no renewal, no new heavy work
         if prio:
             st["priority_pending"][label] = t
-        log(f"lease deny {label} reason=emergency host={mb(s['host'])} docker={mb(s['docker'])} state={s['state']}")
+        if not RETRYING[0]:
+            log(f"lease deny {label} reason=emergency host={mb(s['host'])} docker={mb(s['docker'])} state={s['state']}")
         print(f"heavy WAIT {label}: emergency, host free {mb(s['host'])}MB")
         defer_idle_hint(st, cfg)
         return 1
@@ -904,12 +921,22 @@ def heavy(args, st, cfg):
         return 0
     kind = label.split(":", 1)[0]
     held = len(st["leases"])
+    unseen = not st["learned"]["heavy"].get(learn_key(label), {}).get("peaks")
     reserve = heavy_reserve(st, cfg, learn_key(label))
+    if unseen and any(l.get("unseen") for l in st["leases"].values()):
+        reserve = cfg["heavy_mb"]  # one unseen name at a time rides on its kind's price
     dock = s["docker"]
     reason = None
-    # Priority lane: while a priority request was denied recently, other new leases wait (held ones are never revoked).
+    # Priority lane: while a priority request was denied recently, another new lease is granted only when the waiting
+    # priority work still fits beside it (effective free - this reserve >= the largest waiting reserve); otherwise it
+    # waits, also with nothing held, so the floor of one goes to the priority work. Held leases are never revoked.
     waiting = next((p for p in prefixes if any(k.startswith(p) for k in st["priority_pending"])), None)
-    if not prio and waiting:
+    lane_mb = max((heavy_reserve(st, cfg, learn_key(k)) for k in st["priority_pending"] if priority_match(k, prefixes)),
+                  default=0)
+    # The lane relaxes for memory only: a waiting Docker-kind priority request keeps other Docker-kind work out.
+    lane_docker = kind in DOCKER_KINDS and any(k.split(":", 1)[0] in DOCKER_KINDS for k in st["priority_pending"]
+                                               if priority_match(k, prefixes))
+    if not prio and waiting and (lane_docker or s["eff"] is None or s["eff"] - reserve < lane_mb):
         reason = f"GOVERNOR: priority work waiting ({waiting})"
     elif SEVERITY[s["state"]] >= SEVERITY["shrink"]:
         reason = f"state {s['state']}"
@@ -924,7 +951,8 @@ def heavy(args, st, cfg):
     if reason:
         if prio:
             st["priority_pending"][label] = t
-        log(f"lease deny {label} reason={reason} host={mb(s['host'])} docker={mb(dock)} state={s['state']}")
+        if not RETRYING[0]:  # a waiting acquire logs its first denial, not every poll
+            log(f"lease deny {label} reason={reason} host={mb(s['host'])} docker={mb(dock)} state={s['state']}")
         print(f"heavy WAIT {label}: {reason}")
         if not reason.startswith("GOVERNOR: priority") and "another docker-kind" not in reason:  # memory denials
             defer_idle_hint(st, cfg)
@@ -932,6 +960,8 @@ def heavy(args, st, cfg):
     st["priority_pending"].pop(label, None)
     holder = pending["aid"] if pending and pending.get("aid") in st["running"] else "session"
     st["leases"][label] = {"kind": kind, "t": t, "t0": t, "holder": holder, "free_at": s["host"], "reserve": reserve}
+    if unseen:
+        st["leases"][label]["unseen"] = True
     log(f"lease grant {label} holder {holder} held={held + 1} host={mb(s['host'])} docker={mb(dock)} state={s['state']} reserve={reserve}MB")
     print(f"heavy ok {label}")
     return 0
@@ -1276,11 +1306,62 @@ def main(argv, stdin):
             json.dump(st, f)
         os.replace(tmp, STATE)
     for show in AFTER_LOCK:  # the docker, lsof, ps and simctl probes run here, outside state.lock
-        show()
+        try:
+            show()
+        except Exception as e:  # a hint that fails never changes the answer already decided
+            log(f"ERROR after-lock {e!r}")
     return code or 0
 
 
+RETRYING = [False]  # a waiting acquire is on its second or later ask: its denials are not logged again
+QUIET = [False]     # a waiting acquire that will ask again: no idle-service hint
+sleep = time.sleep
+
+
+def split_wait(argv):
+    """`heavy acquire <label> --wait <seconds>` -> (argv without the flag, seconds within [0, WAIT_MAX_S]);
+    seconds is None when the value is missing or not a number."""
+    if argv[:2] != ["heavy", "acquire"] or not any(a.startswith("--wait") for a in argv):
+        return argv, 0.0
+    if len(argv) != 5 or argv[3] != "--wait":  # only `heavy acquire <label> --wait <seconds>`: the hook reads the label there
+        return argv, None
+    try:
+        s = float(argv[4])
+    except ValueError:
+        return argv, None
+    if not math.isfinite(s):
+        return argv, None
+    return argv[:3], max(0.0, min(float(WAIT_MAX_S), s))
+
+
 def run(argv, stdin):
+    argv, wait = split_wait(list(argv))
+    if wait is None:
+        sys.stderr.write("usage: governor.py heavy acquire <kind>:<name> [--wait <seconds>]  (the flag follows the name)\n")
+        return 2
+    if not wait:
+        return attempt(argv, stdin)
+    # Waiting acquire: each attempt takes and releases state.lock like any other call, so hooks and other agents
+    # are never held up; only the last attempt's line is printed. ponytail: no queue order among waiters, first to
+    # ask after memory frees wins; priority lanes order what matters, add tickets if starvation shows in the log.
+    deadline = now() + wait
+    try:
+        while True:
+            final = now() >= deadline
+            QUIET[0] = not final  # idle-service probes and their hint run for the answer that is printed, not every poll
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = attempt(argv, stdin)
+            if code != 1 or final:
+                sys.stdout.write(out.getvalue())
+                return code
+            RETRYING[0] = True
+            sleep(WAIT_POLL_S)
+    finally:
+        RETRYING[0] = QUIET[0] = False
+
+
+def attempt(argv, stdin):
     try:
         return main(argv, stdin)
     except Exception as e:  # fail open
