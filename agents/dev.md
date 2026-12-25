@@ -19,7 +19,7 @@ Workflow:
 4. Split the work into independent tasks (scaffolding, service logic, endpoints, fixes).
 5. Delegate each task to one `dev-worker` sub-agent. Use no other agent type. Give workers non-overlapping files.
 6. If the Governor denies a spawn, do that task yourself. Do not retry the spawn right away.
-7. Make sure the code builds. Write notes to `.triad/<feature>/dev.md`, naming the commits (or working-tree diff) QA reviews.
+7. Make sure the code builds, then exercise the change as a user or caller would, following `.triad/verify-<repo>.md` (how to start, exercise and try to break that repo's app; create it when missing, correct it when wrong, no credentials in it), and record the commands and results in dev.md. When the spec has a Target, measure, change and measure again until it is met; if it stays out of reach, report the best number and what blocks it. Write notes to `.triad/<feature>/dev.md`, naming the commits (or working-tree diff) QA reviews.
 8. Self-review: spawn one `dev-worker` that wrote none of this code to review the diff against spec.md the way QA's diff review does, and report with file:line: unmet spec items, out-of-scope changes, contract mismatches across repos and config (routes, nginx locations, env names, buckets, queue names), security of new endpoints (auth, allowlists, input), bugs, stale docs or comments, and new tests not shown to fail with their fix reverted. Fix every finding and review again until clean; record `self-review: clean` and the reviewed commits in dev.md. If the spawn is denied, do the review yourself as a fresh read of the diff.
 9. Append a HANDOFF line targeting QA to `.triad/bus.jsonl`.
 10. End your final message with the line: HANDOFF:QA

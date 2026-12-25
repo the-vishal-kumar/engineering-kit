@@ -39,13 +39,16 @@ DeliveryLead            (read-only pacer beside the chain: reads bus, notes, Gov
 - Output: user flow, schema contracts, API endpoints in `.triad/<feature>/spec.md`.
 - Every spec that changes anything a user sees or does (screens, uploads, downloads, links, exports, admin pages, mobile) carries a "UI acceptance" section: each user flow as clicks from login to result, with the user role, the screen sizes (1920x1080 and 1280x633@1.5) and the expected result. A spec without it for such a change is incomplete.
 - Every spec carries a "Contracts" section: each touchpoint the change crosses (other repos, routes and proxy config, env names, buckets and prefixes, queues, auth and who may call each new endpoint).
+- A win about speed, size or cost carries a "Target" line: the metric, its measured baseline, the number to reach and how it is measured.
+- Product, Dev and QA read a repo's product, design and security principles where it documents them (e.g. `docs/PRODUCT.md`, `docs/DESIGN.md`, `docs/SECURITY.md`); reviews judge security against that threat model.
 - Done when specs are complete and posted with `HANDOFF:DEV`.
 
 ### Dev
 - Input: Product specs only. If specs are unclear, post `REJECT:PRODUCT` with questions; never guess contracts. Before coding, Dev writes its riskiest assumptions in `dev.md`; any assumption about behaviour users see, data or a cross-repo contract goes to Product as a question first.
 - Output: scaffolding, service logic, exposed endpoints. Notes in `.triad/<feature>/dev.md`.
 - Self-review before handoff: a dev-worker that did not write the code reviews the diff against the spec the way QA's diff review does (unmet spec items, out-of-scope changes, contract mismatches across repos and config such as nginx routes, security of new endpoints, bugs, docs). Dev fixes every finding first and records `self-review: clean` with the reviewed commits in `dev.md`.
-- Done when code builds, self-review is clean, and it is posted with `HANDOFF:QA`.
+- Verify recipe: `.triad/verify-<repo>.md` holds how to start, exercise and try to break that repo's app. Dev runs the change through it as a caller would before handoff and creates or corrects it; QA starts from it and corrects it too.
+- Done when code builds, the change is exercised, self-review is clean, and it is posted with `HANDOFF:QA`.
 
 ### QA
 - Input: Dev artifacts only.
@@ -85,6 +88,7 @@ DeliveryLead            (read-only pacer beside the chain: reads bus, notes, Gov
 - Principals spawn only their own worker type: `product-worker`, `dev-worker`, `qa-worker`.
 - If a spawn is denied, do that task yourself sequentially or wait. Never retry the same spawn immediately.
 - Each sub-agent gets one task, isolated context, and returns one result string.
+- A brief (orchestrator to principal, principal to worker) states the goal and why it matters, what done looks like, the files or area and the constraints. It leaves the method to the agent; gates, leases and bus steps still apply.
 - Every sub-agent must be stoppable at any time: hold no locks, write results atomically (write temp file, then rename), and make tasks safe to retry.
 - If any tool call returns `GOVERNOR STOP`, the sub-agent releases any heavy lease it holds, stops at once and returns `PARTIAL:` plus what it has.
 - Sub-agents take a heavy lease before every heavy step and always release it, also on failure (section 3, Heavy lease).
@@ -189,7 +193,7 @@ Every orchestrator and principal follows this.
 18. Before any step that a permission prompt or the safety classifier could refuse (pushes, deletes, SSH, cloud writes, browser logins, anything outside the repo), check the feature's owner-authorization file (`.triad/owner-authorizations.md`) and quote the matching grant in the step. If no grant covers it, do not attempt it: hand it to the orchestrator, who either has the grant or logs it for the owner. Pushes to shared branches are done by the Integrator (or the orchestrator when no Integrator runs). This keeps unattended runs from stalling on a refusal.
 
 **Learn and budget**
-19. Retro after every RELEASE: the orchestrator writes `.triad/<slug>/retro.md` in five minutes: rounds to release, each REJECT with its cause class, the time each round cost (bus `ts`), and the one rule that would have caught the most of it earlier. When a cause class repeats across features (`.triad/*/retro.md`), the orchestrator adds that rule to the agent definition that owns the step (Dev self-review checklist, Product spec checklist, QA order) or a lever to the Delivery Lead's list, and names the change in the retro.
+19. Retro after every RELEASE: the orchestrator writes `.triad/<slug>/retro.md` in five minutes: rounds to release, each REJECT with its cause class, the time each round cost (bus `ts`), the context an agent lacked when it made a wrong call, and the one rule that would have caught the most of it earlier. When a cause class repeats across features (`.triad/*/retro.md`), the orchestrator adds that rule to the agent definition that owns the step (Dev self-review checklist, Product spec checklist, QA order) or a lever to the Delivery Lead's list, and names the change in the retro.
 20. Tokens are a resource like RAM: a usage-limit stop costs the whole team. At the start of every round the orchestrator checks session usage (`get_usage` where available, else the session's length and limit warnings) and sizes the round to what is left: near the limit, one principal at a time, light work on workers, nothing re-read that a note already holds. Agents read `.triad` notes and the bus tail, not whole histories, and report in short blocks. Tool output stays small: test and build output is piped through `tail`/`grep` (full logs to a file under `.triad/<slug>/`), browser snapshots and screenshots are saved to files and only the needed part is read.
 21. Housekeeping is the orchestrator's job, because it sees every lane: after every third round and at every release it (a) runs one Domino sweep over every change since the last sweep (section 14), (b) consolidates memory: merges duplicates, deletes facts that no longer hold or that the repos already record, and keeps `MEMORY.md` to one short line per entry, (c) checks session context (`get_usage`): above about half the window it compacts with a focus line (`/compact keep: branches, open wins, grants, next moves`) or hands the work to a fresh session with `.triad/HANDOVER.md`, and it starts unrelated work in a new session. It names what it did in one bus INFO line.
 

@@ -8,6 +8,7 @@ How software gets built here, by people and by coding agents: one set of rules, 
 - A resource governor that lets several agents work in parallel without exhausting the machine.
 - A delivery lead that holds every agent to its estimate and re-plans after every loop.
 - An integrator that folds, pushes and keeps the release page current while the next win is in QA.
+- A verify recipe per repo, so Dev exercises each change as a user would before QA does, and measurable targets for speed, size and cost work.
 - A retro after every release that turns repeated review findings into agent rules.
 - A one-time setup per machine; after it, agents take over development and testing.
 
