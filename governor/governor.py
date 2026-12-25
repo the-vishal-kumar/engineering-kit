@@ -537,7 +537,7 @@ def cleanup(st, cfg):
         log(f"drop stale agent {aid} ({running[aid]['type']}) - silent {t - running[aid]['last_seen']:.0f}s")
         running.pop(aid)
     pend = {k: v for k, v in st["pending_holder"].items()
-            if v.get("aid") in running and t - v.get("t", 0) < cfg["reservation_ttl_s"]}
+            if v.get("aid") in running and t - v.get("t", 0) < (cfg["heavy_ttl_s"] if v.get("denied") else cfg["reservation_ttl_s"])}
     st["pending_holder"] = pend
     st["priority_pending"] = {k: v for k, v in st["priority_pending"].items() if t - v < PRIORITY_WAIT_S}
     for svc in [k for k in st["needs"] if k not in SERVICES]:  # session-held simulator:, port:, container: end after heavy_ttl_s
@@ -602,9 +602,9 @@ def deny(msg):
     return 2
 
 
-def new_record(atype, t):
+def new_record(atype, t, label=""):
     return {"team": team_of(atype), "type": atype, "worker": is_worker(atype), "start": t,
-            "last_seen": t}
+            "last_seen": t, "label": label}
 
 
 # ---------- hook handlers ----------
@@ -623,6 +623,12 @@ def touch(st, cfg, caller_id, caller):
         return rec
     rec["last_seen"] = t
     return rec
+
+
+def spawn_label(ev):
+    """The name or description the spawning agent gave the sub-agent, shown on its `team` row."""
+    ti = ev.get("tool_input") or {}
+    return str(ti.get("name") or ti.get("description") or "")[:40]
 
 
 def on_pre(ev, st, cfg):
@@ -683,7 +689,7 @@ def on_pre(ev, st, cfg):
         running_p = len(principals(st, cfg)) + sum(1 for r in st["reserved"] if not r["worker"])
         if SEVERITY[state] >= SEVERITY["freeze"] and running_p >= max(1, cap):
             return deny(f"machine in {state}; {running_p} principals already running (capacity {cap}). Wait, or run it in this session.")
-        st["reserved"].append({"team": sub, "t": now(), "worker": False})
+        st["reserved"].append({"team": sub, "t": now(), "worker": False, "label": spawn_label(ev)})
         log(f"allow principal {sub}")
         return 0
 
@@ -699,7 +705,7 @@ def on_pre(ev, st, cfg):
         team_used = len(workers(st, cfg, sub_team)) + sum(1 for r in st["reserved"] if r["worker"] and r["team"] == sub_team)
         if used >= cap and team_used:
             return deny(f"worker capacity full ({used}/{cap}). Do this task yourself sequentially or wait.")
-        st["reserved"].append({"team": sub_team, "t": now(), "worker": True})
+        st["reserved"].append({"team": sub_team, "t": now(), "worker": True, "label": spawn_label(ev)})
         log(f"allow {sub} ({used + 1}/{cap}) cap={cap} cpu={s['cpu']:.0f}% host={mb(host)} eff={mb(s['eff'])} "
             f"docker={mb(s['docker'])} leases={len(st['leases'])} state={state}")
         return 0
@@ -715,11 +721,12 @@ def on_start(ev, st, cfg):
     if not aid or not team:
         return 0
     worker = is_worker(atype)
+    label = ""
     for i, r in enumerate(st["reserved"]):
         if r["team"] == team and r["worker"] == worker:
-            st["reserved"].pop(i)
+            label = st["reserved"].pop(i).get("label", "")
             break
-    st["running"][aid] = new_record(atype, now())
+    st["running"][aid] = new_record(atype, now(), label)
     log(f"start {atype} {aid}")
     return 0
 
@@ -889,8 +896,9 @@ def heavy(args, st, cfg):
     if sub == "status":
         heavy_status(st, cfg)
         return 0
-    pending = st["pending_holder"].pop(label, None) if sub in ("acquire", "release") else None
+    pending = st["pending_holder"].get(label) if sub in ("acquire", "release") else None
     if sub == "release":
+        st["pending_holder"].pop(label, None)
         lease = st["leases"].pop(label, None)
         if lease is None:
             log(f"lease release {label} unknown")
@@ -898,6 +906,13 @@ def heavy(args, st, cfg):
         log(f"lease release {label} holder {lease['holder']}")
         learn_from_lease(st, cfg, label, lease)
         return 0
+    if sub == "acquire" and not RETRYING[0]:
+        WAITER[:] = [pending.get("aid") if pending else None, False]
+    elif sub == "acquire" and WAITER[0] and WAITER[0] not in st["running"]:
+        WAITER[1] = True  # its SubagentStop already dropped the pending holder: a grant now would belong to nobody
+        log(f"lease wait ended {label}: agent {WAITER[0]} has stopped")
+        print(f"heavy WAIT {label}: the agent that asked has stopped")
+        return 1
     if sub != "acquire" or not LABEL_RE.fullmatch(label):
         sys.stderr.write("usage: governor.py heavy acquire <kind>:<name> [--wait <seconds>] | heavy release <kind>:<name> | heavy status\n"
                          f"kinds: {' '.join(HEAVY_KINDS)}\n")
@@ -907,6 +922,8 @@ def heavy(args, st, cfg):
     prefixes = read_priority()
     prio = priority_match(label, prefixes)
     if s["host"] is not None and s["host"] < cfg["agent_mb"]:  # raw emergency: no renewal, no new heavy work
+        if pending:
+            pending["denied"], pending["t"] = True, t
         if prio:
             st["priority_pending"][label] = t
         if not RETRYING[0]:
@@ -915,6 +932,7 @@ def heavy(args, st, cfg):
         defer_idle_hint(st, cfg)
         return 1
     if label in st["leases"]:
+        st["pending_holder"].pop(label, None)
         st["leases"][label]["t"] = t
         log(f"lease renew {label}")
         print(f"heavy renewed {label}")
@@ -949,6 +967,8 @@ def heavy(args, st, cfg):
     elif held and (s["eff"] is None or s["eff"] < reserve):
         reason = f"effective free {mb(s['eff'])}MB < reserve {reserve}MB with {held} held"
     if reason:
+        if pending:  # the chained retry (wait 30, 60, 120 s, acquire again) is the same agent's: keep it for the next attempt
+            pending["denied"], pending["t"] = True, t
         if prio:
             st["priority_pending"][label] = t
         if not RETRYING[0]:  # a waiting acquire logs its first denial, not every poll
@@ -958,6 +978,7 @@ def heavy(args, st, cfg):
             defer_idle_hint(st, cfg)
         return 1
     st["priority_pending"].pop(label, None)
+    st["pending_holder"].pop(label, None)
     holder = pending["aid"] if pending and pending.get("aid") in st["running"] else "session"
     st["leases"][label] = {"kind": kind, "t": t, "t0": t, "holder": holder, "free_at": s["host"], "reserve": reserve}
     if unseen:
@@ -1230,7 +1251,7 @@ def team_view(st, cfg, usage=None):
                 owned.setdefault(n.get("aid"), []).append(f"{svc} ({lab})")
     for label, l in st["leases"].items():
         leases.setdefault(l["holder"], []).append(label)
-    rows = [(aid, f"{r['type']} {aid}, started {time.strftime('%H:%M', time.localtime(r['start']))}, "
+    rows = [(aid, f"{r['type']}{' ' + r['label'] if r.get('label') else ''} {aid}, started {time.strftime('%H:%M', time.localtime(r['start']))}, "
                   f"last seen {t - r['last_seen']:.0f}s ago" + (" stale" if is_stale(st, cfg, aid, r) else ""))
             for aid, r in sorted(st["running"].items(), key=lambda x: x[1]["start"])]
     if "session" in owned or "session" in leases:
@@ -1315,6 +1336,7 @@ def main(argv, stdin):
 
 RETRYING = [False]  # a waiting acquire is on its second or later ask: its denials are not logged again
 QUIET = [False]     # a waiting acquire that will ask again: no idle-service hint
+WAITER = [None, False]  # the agent whose command is waiting, and whether it has ended (the wait then stops)
 sleep = time.sleep
 
 
@@ -1352,13 +1374,14 @@ def run(argv, stdin):
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
                 code = attempt(argv, stdin)
-            if code != 1 or final:
+            if code != 1 or final or WAITER[1]:
                 sys.stdout.write(out.getvalue())
                 return code
             RETRYING[0] = True
             sleep(WAIT_POLL_S)
     finally:
         RETRYING[0] = QUIET[0] = False
+        WAITER[:] = [None, False]
 
 
 def attempt(argv, stdin):

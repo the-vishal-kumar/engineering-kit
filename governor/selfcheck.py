@@ -448,7 +448,12 @@ def _():
     pre("W1", "dev-worker", tool="Bash", command=f"echo {LIVE_GOV} heavy acquire test:two")
     V["host"] = 3000  # second lease cannot fit: denied
     assert heavy("acquire", "test:two")[0] == 1
+    assert state()["pending_holder"]["test:two"]["denied"]  # kept for the chained retry
+    pre("W1", "dev-worker", tool="Bash", command="ls")  # a later tool call (the poll of a backgrounded loop) keeps it
+    assert state()["pending_holder"]["test:two"]["aid"] == "W1"
+    stop("W1")
     assert "test:two" not in state()["pending_holder"]
+    start("W1", "dev-worker")
     V["host"] = 12000
     pre("W1", "dev-worker", tool="Bash", command=f"grep '{LIVE_GOV} heavy acquire test:three' x")
     assert "test:three" in state()["pending_holder"]
@@ -1469,6 +1474,70 @@ def _():
         os.remove(g.PROBES)
 
 
+@case("65 a lease granted on a chained retry after denials is credited to the agent, not the session")
+def _():
+    reset()
+    start("W1", "dev-worker")
+    start("W2", "dev-worker")
+    assert acquire_as("W1", "dev-worker", "test:held") == 0
+    pre("W2", "dev-worker", tool="Bash", command=f"{LIVE_GOV} heavy acquire test:retry && do-step")
+    V["host"] = 3000  # denied: another lease is held and the reserve does not fit
+    assert heavy("acquire", "test:retry")[0] == 1
+    tick(30)
+    assert heavy("acquire", "test:retry")[0] == 1  # the retry inside the same command
+    tick(60)
+    pre("W1", "dev-worker", tool="Bash", command="ls")  # another agent's command leaves it alone
+    assert state()["pending_holder"]["test:retry"]["aid"] == "W2"
+    pre("W2", "dev-worker", tool="Bash", command=f"{LIVE_GOV} heavy acquire test:retry")  # its own retry command keeps it
+    V["host"] = 10  # raw emergency denial
+    t0 = state()["pending_holder"]["test:retry"]["t"]
+    tick(5)
+    assert heavy("acquire", "test:retry")[0] == 1
+    assert state()["pending_holder"]["test:retry"]["t"] > t0  # the emergency denial renews it too
+    V["host"] = 3000
+    tick(121)  # longer than the reservation TTL
+    pre()
+    assert state()["pending_holder"]["test:retry"]["aid"] == "W2"
+    V["host"] = 12000
+    assert heavy("acquire", "test:retry")[0] == 0
+    assert state()["leases"]["test:retry"]["holder"] == "W2", state()["leases"]
+    assert "test:retry" not in state()["pending_holder"]
+    code, out = call("team")
+    assert re.search(r"agent dev-worker W2.*leases test:retry", out), out
+    assert "grant test:retry holder W2" in log()
+
+
+@case("67 an auto-backgrounded retry loop: other tool calls by the agent between the denial and the grant keep the credit")
+def _():
+    reset()
+    start("W1", "dev-worker")
+    assert acquire_as("W1", "dev-worker", "test:held") == 0
+    pre("W1", "dev-worker", tool="Bash", command=f"{LIVE_GOV} heavy acquire test:bg && do-step")
+    V["host"] = 3000
+    assert heavy("acquire", "test:bg")[0] == 1
+    for c in ("tail -f out", "ls"):  # polls of the background task
+        tick(30)
+        pre("W1", "dev-worker", tool="Bash", command=c)
+    pre("W1", "dev-worker", tool="Read", file_path="x")
+    V["host"] = 12000
+    assert heavy("acquire", "test:bg")[0] == 0
+    assert state()["leases"]["test:bg"]["holder"] == "W1", state()["leases"]
+
+
+@case("66 team rows carry the name the spawning agent gave the sub-agent")
+def _():
+    reset()
+    pre(tool="Agent", subagent_type="dev", name="dev-example-feature")
+    start("D1", "dev")
+    pre(tool="Agent", subagent_type="dev-worker", description="review the diff")
+    start("W9", "dev-worker")
+    start("W8", "qa-worker")  # no spawn seen: no label, no crash
+    assert state()["running"]["D1"]["label"] == "dev-example-feature"
+    code, out = call("team")
+    assert "agent dev dev-example-feature D1" in out and "agent dev-worker review the diff W9" in out, out
+    assert "agent qa-worker W8" in out, out
+
+
 @case("70 heavy reserve: a name with no history takes its kind's upper-quartile reserve once 3 keys have history; else heavy_mb")
 def _():
     reset(host=12000)
@@ -1654,6 +1723,46 @@ def _():
         assert code == 1 and "ERROR after-lock" in log(), (code, log())
     finally:
         g.idle_hint = real
+
+
+@case("81 acquire --wait: a lease granted on a later ask belongs to the agent that asked, and its SubagentStop releases it")
+def _():
+    reset(host=16000)
+    start("P1", "dev")
+    start("W1", "dev-worker")
+    assert heavy("acquire", "test:held")[0] == 0
+    V["host"] = 3000
+    pre("W1", "dev-worker", tool="Bash", command=f"{LIVE_GOV} heavy acquire test:late --wait 30 && do-step")
+
+    def on_sleep(n):
+        if n == 5:  # five denied asks later the pending holder is still the worker
+            V["host"] = 16000
+    code, out, naps = waiting("test:late", 30, on_sleep)
+    assert code == 0 and len(naps) == 5, (code, out, naps)
+    assert state()["leases"]["test:late"]["holder"] == "W1", state()["leases"]
+    stop("W1")
+    assert "test:late" not in state()["leases"] and "lease released on stop test:late" in log(), log()
+
+
+@case("82 acquire --wait: the wait stops when the agent that asked has ended; nothing is granted under the session")
+def _():
+    reset(host=16000)
+    start("P1", "dev")
+    start("W1", "dev-worker")
+    assert heavy("acquire", "test:held")[0] == 0
+    V["host"] = 3000
+    pre("W1", "dev-worker", tool="Bash", command=f"{LIVE_GOV} heavy acquire test:orphan --wait 30 && do-step")
+
+    def on_sleep(n):
+        if n == 1:
+            stop("W1")
+            V["host"] = 16000  # memory frees right after: the old loop would grant it to the session
+    code, out, naps = waiting("test:orphan", 30, on_sleep)
+    assert code == 1 and len(naps) == 1 and "has stopped" in out, (code, out, naps)
+    assert "test:orphan" not in state()["leases"], state()["leases"]
+    assert g.WAITER == [None, False]
+    code, out, naps = waiting("test:mine", 30, lambda n: None)  # the session's own wait is unaffected
+    assert code == 0, (code, out)
 
 
 print(f"selfcheck: {len(PASSED)}/{len(PASSED)} passed ({CANDIDATE})")
